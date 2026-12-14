@@ -1,8 +1,11 @@
 package core
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 
+	"github.com/openai/openai-go/v4/packages/param"
 	"github.com/openai/openai-go/v4/responses"
 )
 
@@ -13,6 +16,11 @@ const (
 	AwaitingLLM
 	CallingTools
 	Errored
+)
+
+var (
+	ErrInvalidState    = errors.New("agent entered an invalid state")
+	ErrSessionNotFound = errors.New("session not found")
 )
 
 type State struct {
@@ -29,6 +37,8 @@ type State struct {
 	LlmCalls  int64
 	LlmCallId string
 
+	PendingTools []responses.ResponseFunctionToolCall
+
 	TerminatingError string
 }
 
@@ -43,8 +53,21 @@ func (s *State) Step(e Event) error {
 		if e.CallId != s.LlmCallId {
 			return nil
 		}
+		results := make([]responses.ResponseInputItemUnionParam, len(e.Items))
+		for i, res := range e.Items {
+			if res.Type == "function_call" {
+				s.PendingTools = append(s.PendingTools, res.AsFunctionCall())
+			}
+			results[i] = param.Override[responses.ResponseInputItemUnionParam](json.RawMessage(res.RawJSON()))
+		}
+		s.Items = append(s.Items, results...)
+		s.LlmCallId = ""
 
-		// TODO
+		if len(s.PendingTools) > 0 {
+			s.Status = CallingTools
+		} else {
+			s.Status = Idle
+		}
 	}
 
 	s.Version++
@@ -57,12 +80,35 @@ func (s *State) infer() {
 	s.Status = AwaitingLLM
 }
 
-func (s *State) LlmCall(spec *AgentSpec) (LLMRequest, error) {
-	// TODO
+func (s *State) LlmCall(spec *AgentSpec) (LlmRequest, error) {
+	if s.Status != AwaitingLLM {
+		return LlmRequest{}, ErrInvalidState
+	}
+
+	//  return LLMRequest{
+	//  	CallId:    s.LlmCallId,
+	//  	SessionId: s.SessionId,
+	//  	TenantId:  s.TenantId,
+	//  	RawRequest: responses.ResponseNewParams{
+	//  		Model:        spec.Model,
+	//  		Instructions: openai.String(spec.Instructions),
+	//  		Input: responses.ResponseNewParamsInputUnion{
+	//  			OfInputItemList: s.Items,
+	//  		},
+	//  		Tools:           spec.Tools,
+	//  		Reasoning:       spec.Reasoning,
+	//  		Text:            spec.Text,
+	//  		MaxOutputTokens: spec.MaxOutputTokens,
+	//  		Store:           openai.Bool(false),
+	//  		Include: []responses.ResponseIncludable{
+	//  			"reasoning.encrypted_content",
+	//  		},
+	//  	},
+	//  }, nil
 }
 
 type Event interface {
-	eventSessionId() string
+	EventSessionId() string
 }
 
 type Input struct {
@@ -70,7 +116,7 @@ type Input struct {
 	Item      responses.ResponseInputItemMessageParam
 }
 
-func (i Input) eventSessionId() string { return i.SessionId }
+func (i Input) EventSessionId() string { return i.SessionId }
 
 type LlmCompleted struct {
 	SessionId string
@@ -78,7 +124,7 @@ type LlmCompleted struct {
 	Items     []responses.ResponseOutputItemUnion
 }
 
-func (c LlmCompleted) eventSessionId() string { return c.SessionId }
+func (c LlmCompleted) EventSessionId() string { return c.SessionId }
 
 type LlmFailed struct {
 	SessionId string
@@ -86,7 +132,7 @@ type LlmFailed struct {
 	Err       error
 }
 
-func (c LlmFailed) eventSessionId() string { return c.SessionId }
+func (c LlmFailed) EventSessionId() string { return c.SessionId }
 
 type ToolCompleted struct {
 	SessionId string
@@ -94,4 +140,4 @@ type ToolCompleted struct {
 	Result    map[string]any
 }
 
-func (c ToolCompleted) eventSessionId() string { return c.SessionId }
+func (c ToolCompleted) EventSessionId() string { return c.SessionId }

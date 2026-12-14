@@ -1,4 +1,4 @@
-package core
+package async
 
 import (
 	"context"
@@ -8,17 +8,16 @@ import (
 	"time"
 
 	"golang.org/x/sync/semaphore"
+	"rippit.com/legion/core"
 )
 
 var (
 	ErrReleased           = errors.New("can't deliver on closed reservation")
 	ErrInvalidReservation = errors.New("invalid reservation size")
-	ErrSessionNotFound    = errors.New("session not found")
 	ErrAgentExited        = errors.New("agent exited before handling event")
-	ErrInvalidState       = errors.New("agent entered an invalid state")
 )
 
-func NewAgentManager(ctx context.Context, llm llm.LlmBatchManager, store Store, maxActive int) (*AgentManager, error) {
+func NewAgentManager(ctx context.Context, llm *LlmBatchManager, store core.Store, maxActive int) (*AgentManager, error) {
 	a := &AgentManager{
 		ctx:        ctx,
 		store:      store,
@@ -42,7 +41,7 @@ func NewAgentManager(ctx context.Context, llm llm.LlmBatchManager, store Store, 
 
 type AgentManager struct {
 	ctx   context.Context
-	store Store
+	store core.Store
 
 	agents map[string]*AgentLoop
 	slots  *semaphore.Weighted
@@ -52,7 +51,7 @@ type AgentManager struct {
 	sleep    chan sleepRequest
 	exits    chan agentExit
 
-	llm LlmBatchManager
+	llm *LlmBatchManager
 
 	commitSize int
 	commitWait time.Duration
@@ -60,7 +59,7 @@ type AgentManager struct {
 }
 
 type commitRequest struct {
-	state *State
+	state *core.State
 	done  chan error
 }
 
@@ -81,7 +80,7 @@ func (m *AgentManager) commitProcess(ctx context.Context) {
 		t.Stop()
 		timeout = nil
 
-		states := make([]*State, len(buffer))
+		states := make([]*core.State, len(buffer))
 		for i, commit := range buffer {
 			states[i] = commit.state
 		}
@@ -123,7 +122,7 @@ func (m *AgentManager) commitProcess(ctx context.Context) {
 }
 
 // block agent goroutine until state has been persisted.
-func (m *AgentManager) Commit(ctx context.Context, s *State) error {
+func (m *AgentManager) Commit(ctx context.Context, s *core.State) error {
 	r := commitRequest{
 		state: s,
 		done:  make(chan error),
@@ -139,7 +138,7 @@ func (m *AgentManager) Commit(ctx context.Context, s *State) error {
 }
 
 type eventEnvelope struct {
-	event Event
+	event core.Event
 	done  chan error
 }
 
@@ -189,7 +188,7 @@ func (m *AgentManager) Reserve(ctx context.Context, n int) (*Reservation, error)
 }
 
 // blocks caller until events are confirmed to be handled and durably persisted
-func (r *Reservation) Deliver(ctx context.Context, events []Event) error {
+func (r *Reservation) Deliver(ctx context.Context, events []core.Event) error {
 	if !r.open {
 		return ErrReleased
 	}
@@ -247,7 +246,7 @@ func (r *Reservation) Release() {
 func (m *AgentManager) ensureAgents(ctx context.Context, d delivery) error {
 	missing := make(map[string]struct{})
 	for _, e := range d.events {
-		sessId := e.event.eventSessionId()
+		sessId := e.event.EventSessionId()
 		if _, ok := m.agents[sessId]; ok {
 			continue
 		}
@@ -310,9 +309,9 @@ func (m *AgentManager) route(ctx context.Context, d delivery) {
 	}
 
 	for _, e := range d.events {
-		a, ok := m.agents[e.event.eventSessionId()]
+		a, ok := m.agents[e.event.EventSessionId()]
 		if !ok {
-			e.done <- ErrSessionNotFound
+			e.done <- core.ErrSessionNotFound
 			continue
 		}
 		a.events <- e
@@ -372,8 +371,8 @@ func (m *AgentManager) unregister(a *AgentLoop) bool {
 
 type AgentLoop struct {
 	events chan eventEnvelope
-	spec   *AgentSpec
-	state  *State
+	spec   *core.AgentSpec
+	state  *core.State
 	mgr    *AgentManager
 }
 
@@ -426,7 +425,7 @@ func (a *AgentLoop) handle(ctx context.Context, e eventEnvelope) error {
 	}
 }
 
-func (a *AgentLoop) apply(ctx context.Context, e Event) error {
+func (a *AgentLoop) apply(ctx context.Context, e core.Event) error {
 	if err := a.state.Step(e); err != nil {
 		return err
 	}
@@ -434,12 +433,12 @@ func (a *AgentLoop) apply(ctx context.Context, e Event) error {
 	return a.mgr.Commit(ctx, a.state)
 }
 
-func (a *AgentLoop) advance(ctx context.Context) (Event, error) {
+func (a *AgentLoop) advance(ctx context.Context) (core.Event, error) {
 	switch a.state.Status {
-	case Idle:
+	case core.Idle:
 		return nil, nil
 
-	case AwaitingLLM:
+	case core.AwaitingLLM:
 		req, err := a.state.LlmCall(a.spec)
 		if err != nil {
 			return nil, err
@@ -447,7 +446,7 @@ func (a *AgentLoop) advance(ctx context.Context) (Event, error) {
 		return nil, a.mgr.llm.Submit(ctx, req)
 
 	default:
-		return nil, ErrInvalidState
+		return nil, core.ErrInvalidState
 	}
 }
 

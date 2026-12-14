@@ -1,4 +1,4 @@
-package core
+package async
 
 import (
 	"context"
@@ -7,16 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/openai/openai-go/v4/responses"
+	"rippit.com/legion/core"
 )
-
-type LLMRequest struct {
-	CallId     string
-	SessionId  string
-	TenantId   string
-	RawRequest responses.ResponseNewParams
-	size       int
-}
 
 type BatchStatus uint64
 
@@ -26,11 +18,10 @@ const (
 	Failed
 )
 
-type LLMResult struct {
-	CallId      string
-	SessionId   string
-	TenantId    string
-	RawResponse responses.Response
+type Store interface {
+	LoadUnhandledBatches(ctx context.Context) ([]*Batch, error)
+	InsertBatch(ctx context.Context, b Batch) error
+	MarkBatchHandled(ctx context.Context, id string) error
 }
 
 type BatchMeta struct {
@@ -53,9 +44,9 @@ type batchKey struct {
 }
 
 type BatchProvider interface {
-	Submit(ctx context.Context, reqs []LLMRequest) (string, error)
+	Submit(ctx context.Context, reqs []core.LlmRequest) (string, error)
 	Status(ctx context.Context, id string) (BatchMeta, error)
-	Results(ctx context.Context, id string) ([]LLMResult, error)
+	Results(ctx context.Context, id string) ([]core.LlmResult, error)
 	List(ctx context.Context) ([]BatchMeta, error)
 }
 
@@ -65,7 +56,7 @@ type bufferKey struct {
 }
 
 type buffer struct {
-	requests []LLMRequest
+	requests []core.LlmRequest
 	bytes    int
 	first    time.Time
 	last     time.Time
@@ -80,7 +71,7 @@ type BatchPolicy struct {
 	PollEvery   time.Duration
 }
 
-type EventReceiver func(context.Context, []Event) error
+type EventReceiver func(context.Context, []core.Event) error
 
 type LlmBatchManager struct {
 	mu      sync.Mutex
@@ -138,7 +129,7 @@ func NewLlmBatchManager(
 
 var ErrRequestTooLarge = errors.New("request too large")
 
-func (m *LlmBatchManager) Submit(ctx context.Context, request LLMRequest) error {
+func (m *LlmBatchManager) Submit(ctx context.Context, request core.LlmRequest) error {
 	m.mu.Lock()
 	_, exists := m.calls[request.CallId]
 	m.mu.Unlock()
@@ -152,8 +143,8 @@ func (m *LlmBatchManager) Submit(ctx context.Context, request LLMRequest) error 
 		return err
 	}
 
-	request.size = len(data) + len(request.CallId) + 128
-	if request.size > m.policy.MaxBytes {
+	request.Bytes = len(data) + len(request.CallId) + 128
+	if request.Bytes > m.policy.MaxBytes {
 		return ErrRequestTooLarge
 	}
 
@@ -177,7 +168,7 @@ func (m *LlmBatchManager) Submit(ctx context.Context, request LLMRequest) error 
 	}
 
 	b.requests = append(b.requests, request)
-	b.bytes += request.size
+	b.bytes += request.Bytes
 	b.last = now
 
 	m.calls[request.CallId] = struct{}{}
@@ -197,7 +188,7 @@ func (m *LlmBatchManager) shouldFlush(b *buffer, now time.Time) bool {
 		now.Sub(b.last) >= p.Debounce)
 }
 
-func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []LLMRequest) error {
+func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []core.LlmRequest) error {
 	id, err := m.provider.Submit(ctx, reqs)
 	if err != nil {
 		return err
@@ -246,12 +237,12 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 			var n, size int
 
 			for _, r := range b.requests {
-				if n >= m.policy.MaxRequests || size+r.size > m.policy.MaxBytes {
+				if n >= m.policy.MaxRequests || size+r.Bytes > m.policy.MaxBytes {
 					break
 				}
 
 				n++
-				size += r.size
+				size += r.Bytes
 			}
 
 			err := m.flush(ctx, k, b.requests[:n])
@@ -277,9 +268,9 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 
 func (m *LlmBatchManager) resolveBatch(ctx context.Context, batch *Batch, meta BatchMeta) {
 	if meta.Status == Failed {
-		failures := make([]Event, len(batch.Entries))
+		failures := make([]core.Event, len(batch.Entries))
 		for i, call := range batch.Entries {
-			failures[i] = LlmFailed{SessionId: call.sessionId, CallId: call.callId}
+			failures[i] = core.LlmFailed{SessionId: call.sessionId, CallId: call.callId}
 		}
 		if err := m.deliver(ctx, failures); err != nil {
 			// TODO loggin
@@ -300,7 +291,7 @@ func (m *LlmBatchManager) resolveBatch(ctx context.Context, batch *Batch, meta B
 		return
 	}
 
-	var events []Event
+	var events []core.Event
 
 	m.deliver(ctx)
 }
