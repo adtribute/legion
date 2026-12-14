@@ -1,4 +1,4 @@
-package llm
+package core
 
 import (
 	"context"
@@ -42,9 +42,14 @@ type Batch struct {
 	ProviderId string // External batch ID
 	Model      string
 	TenantId   string
-	Entries    []string
+	Entries    []batchKey
 	CreatedAt  time.Time
 	Handled    bool
+}
+
+type batchKey struct {
+	callId    string
+	sessionId string
 }
 
 type BatchProvider interface {
@@ -54,7 +59,7 @@ type BatchProvider interface {
 	List(ctx context.Context) ([]BatchMeta, error)
 }
 
-type BatchKey struct {
+type bufferKey struct {
 	Model    string
 	TenantId string
 }
@@ -75,21 +80,25 @@ type BatchPolicy struct {
 	PollEvery   time.Duration
 }
 
+type EventReceiver func(context.Context, []Event) error
+
 type LlmBatchManager struct {
 	mu      sync.Mutex
-	buffers map[BatchKey]*buffer
-	batches map[string]struct{}
+	buffers map[bufferKey]*buffer
+	batches map[string]*Batch
 	calls   map[string]struct{}
 
 	provider BatchProvider
 	policy   BatchPolicy
 	store    Store
+	deliver  EventReceiver
 }
 
 func NewLlmBatchManager(
 	ctx context.Context,
 	provider BatchProvider,
 	store Store,
+	deliver EventReceiver,
 	policy BatchPolicy,
 ) (*LlmBatchManager, error) {
 	if policy.MinRequests <= 0 ||
@@ -105,9 +114,10 @@ func NewLlmBatchManager(
 		provider: provider,
 		store:    store,
 		policy:   policy,
-		buffers:  make(map[BatchKey]*buffer),
-		batches:  make(map[string]struct{}),
+		buffers:  make(map[bufferKey]*buffer),
+		batches:  make(map[string]*Batch),
 		calls:    make(map[string]struct{}),
+		deliver:  deliver,
 	}
 
 	batches, err := store.LoadUnhandledBatches(ctx)
@@ -116,10 +126,10 @@ func NewLlmBatchManager(
 	}
 
 	for _, b := range batches {
-		m.batches[b.ProviderId] = struct{}{}
+		m.batches[b.ProviderId] = b
 
 		for _, e := range b.Entries {
-			m.calls[e] = struct{}{}
+			m.calls[e.callId] = struct{}{}
 		}
 	}
 
@@ -128,7 +138,7 @@ func NewLlmBatchManager(
 
 var ErrRequestTooLarge = errors.New("request too large")
 
-func (m *LlmBatchManager) Submit(request LLMRequest) error {
+func (m *LlmBatchManager) Submit(ctx context.Context, request LLMRequest) error {
 	m.mu.Lock()
 	_, exists := m.calls[request.CallId]
 	m.mu.Unlock()
@@ -147,7 +157,7 @@ func (m *LlmBatchManager) Submit(request LLMRequest) error {
 		return ErrRequestTooLarge
 	}
 
-	k := BatchKey{
+	k := bufferKey{
 		Model:    string(request.RawRequest.Model),
 		TenantId: request.TenantId,
 	}
@@ -187,7 +197,7 @@ func (m *LlmBatchManager) shouldFlush(b *buffer, now time.Time) bool {
 		now.Sub(b.last) >= p.Debounce)
 }
 
-func (m *LlmBatchManager) flush(ctx context.Context, k BatchKey, reqs []LLMRequest) error {
+func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []LLMRequest) error {
 	id, err := m.provider.Submit(ctx, reqs)
 	if err != nil {
 		return err
@@ -197,12 +207,12 @@ func (m *LlmBatchManager) flush(ctx context.Context, k BatchKey, reqs []LLMReque
 		ProviderId: id,
 		Model:      k.Model,
 		TenantId:   k.TenantId,
-		Entries:    make([]string, len(reqs)),
+		Entries:    make([]batchKey, len(reqs)),
 		CreatedAt:  time.Now(),
 	}
 
 	for i, req := range reqs {
-		b.Entries[i] = req.CallId
+		b.Entries[i] = batchKey{callId: req.CallId, sessionId: req.SessionId}
 	}
 
 	err = m.store.InsertBatch(ctx, b)
@@ -258,6 +268,63 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 
 			if len(b.requests) == 0 {
 				delete(m.buffers, k)
+			}
+		}
+
+		m.mu.Unlock()
+	}
+}
+
+func (m *LlmBatchManager) resolveBatch(ctx context.Context, batch *Batch, meta BatchMeta) {
+	if meta.Status == Failed {
+		failures := make([]Event, len(batch.Entries))
+		for i, call := range batch.Entries {
+			failures[i] = LlmFailed{SessionId: call.sessionId, CallId: call.callId}
+		}
+		if err := m.deliver(ctx, failures); err != nil {
+			// TODO loggin
+			return
+		}
+		m.mu.Lock()
+		delete(m.batches, meta.Id)
+		for _, call := range batch.Entries {
+			delete(m.calls, call.callId)
+		}
+		m.mu.Unlock()
+	}
+
+	results, err := m.provider.Results(ctx, meta.Id)
+	if err != nil {
+		// TODO logging
+		// just try again later
+		return
+	}
+
+	var events []Event
+
+	m.deliver(ctx)
+}
+
+func (m *LlmBatchManager) pollLoop(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	for {
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return
+		}
+
+		m.mu.Lock()
+
+		for id, batch := range m.batches {
+			meta, err := m.provider.Status(ctx, id)
+			if err != nil {
+				// TODO logging
+				continue
+			}
+
+			if meta.Status == Waiting {
+				continue
 			}
 		}
 

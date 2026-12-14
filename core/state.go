@@ -17,6 +17,7 @@ const (
 
 type State struct {
 	SessionId string
+	TenantId  string
 
 	// incremented after each FSM Step to tie break
 	Version int
@@ -28,7 +29,7 @@ type State struct {
 	LlmCalls  int64
 	LlmCallId string
 
-	TerimatingError string
+	TerminatingError string
 }
 
 // agent finite state machine
@@ -56,6 +57,10 @@ func (s *State) infer() {
 	s.Status = AwaitingLLM
 }
 
+func (s *State) LlmCall(spec *AgentSpec) (LLMRequest, error) {
+	// TODO
+}
+
 type Event interface {
 	eventSessionId() string
 }
@@ -74,6 +79,14 @@ type LlmCompleted struct {
 }
 
 func (c LlmCompleted) eventSessionId() string { return c.SessionId }
+
+type LlmFailed struct {
+	SessionId string
+	CallId    string
+	Err       error
+}
+
+func (c LlmFailed) eventSessionId() string { return c.SessionId }
 
 type ToolCompleted struct {
 	SessionId string

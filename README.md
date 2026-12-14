@@ -1,2 +1,2 @@
 # Legion
-A runtime for large scale asynchronous agentic workloads.
+A runtime for large scale, highly reliable, asynchronous agentic workloads.
