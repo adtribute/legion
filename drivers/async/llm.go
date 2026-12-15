@@ -71,7 +71,7 @@ type BatchPolicy struct {
 	PollEvery   time.Duration
 }
 
-type EventReceiver func(context.Context, []core.Event) error
+type EventReceiver func(context.Context, []core.DeliverableEvent) error
 
 type LlmBatchManager struct {
 	mu      sync.Mutex
@@ -268,7 +268,7 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 
 func (m *LlmBatchManager) resolveBatch(ctx context.Context, batch *Batch, meta BatchMeta) {
 	if meta.Status == Failed {
-		failures := make([]core.Event, len(batch.Entries))
+		failures := make([]core.DeliverableEvent, len(batch.Entries))
 		for i, call := range batch.Entries {
 			failures[i] = core.LlmFailed{SessionId: call.sessionId, CallId: call.callId}
 		}
@@ -291,7 +291,7 @@ func (m *LlmBatchManager) resolveBatch(ctx context.Context, batch *Batch, meta B
 		return
 	}
 
-	var events []core.Event
+	var events []core.DeliverableEvent
 
 	m.deliver(ctx)
 }

@@ -3,6 +3,7 @@ package async
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -138,7 +139,7 @@ func (m *AgentManager) Commit(ctx context.Context, s *core.State) error {
 }
 
 type eventEnvelope struct {
-	event core.Event
+	event core.DeliverableEvent
 	done  chan error
 }
 
@@ -188,7 +189,7 @@ func (m *AgentManager) Reserve(ctx context.Context, n int) (*Reservation, error)
 }
 
 // blocks caller until events are confirmed to be handled and durably persisted
-func (r *Reservation) Deliver(ctx context.Context, events []core.Event) error {
+func (r *Reservation) Deliver(ctx context.Context, events []core.DeliverableEvent) error {
 	if !r.open {
 		return ErrReleased
 	}
@@ -402,7 +403,7 @@ func (a *AgentLoop) run(ctx context.Context) error {
 }
 
 func (a *AgentLoop) handle(ctx context.Context, e eventEnvelope) error {
-	err := a.apply(ctx, e.event)
+	err := a.apply(ctx, []core.Event{e.event})
 	e.done <- err
 
 	if err != nil {
@@ -425,15 +426,17 @@ func (a *AgentLoop) handle(ctx context.Context, e eventEnvelope) error {
 	}
 }
 
-func (a *AgentLoop) apply(ctx context.Context, e core.Event) error {
-	if err := a.state.Step(e); err != nil {
-		return err
+func (a *AgentLoop) apply(ctx context.Context, ee []core.Event) error {
+	for _, e := range ee {
+		if err := a.state.Step(e); err != nil {
+			return err
+		}
 	}
 
 	return a.mgr.Commit(ctx, a.state)
 }
 
-func (a *AgentLoop) advance(ctx context.Context) (core.Event, error) {
+func (a *AgentLoop) advance(ctx context.Context) ([]core.Event, error) {
 	switch a.state.Status {
 	case core.Idle:
 		return nil, nil
@@ -444,6 +447,100 @@ func (a *AgentLoop) advance(ctx context.Context) (core.Event, error) {
 			return nil, err
 		}
 		return nil, a.mgr.llm.Submit(ctx, req)
+
+	case core.CallingTools:
+		var events []core.Event
+
+		for _, call := range a.state.PendingTools {
+			if _, ok := a.state.PromisedTools[call.CallID]; ok {
+				continue
+			}
+
+			args := core.ParseToolArgs(call)
+
+			if call.Type == "tool_search_call" || call.Name == "ToolSearch" {
+				q, _ := args["query"].(string)
+				lim := 5
+				if l, ok := args["limit"].(float64); ok && l > 0 {
+					lim = int(l)
+				}
+				events = append(events, core.ToolSearchResults{
+					CallId:     call.CallID,
+					FoundTools: core.ToolSearch(a.spec, q, lim),
+				})
+				continue
+			}
+
+			t := a.spec.FindTool(call.Name)
+			if t == nil {
+				events = append(events, core.ToolCompleted{
+					SessionId: a.state.SessionId,
+					CallId:    call.CallID,
+					Result:    map[string]any{"error": fmt.Sprintf("tool %s not found", call.Name)},
+					IsError:   true,
+				})
+				continue
+			}
+
+			if t.Type == "tool_search" {
+				q, _ := args["query"].(string)
+				lim := 5
+				if l, ok := args["limit"].(float64); ok && l > 0 {
+					lim = int(l)
+				}
+				events = append(events, core.ToolSearchResults{
+					CallId:     call.CallID,
+					FoundTools: core.ToolSearch(a.spec, q, lim),
+				})
+				continue
+			}
+
+			asyncResp, syncResp, err := t.Call(ctx, args)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
+				events = append(events, core.ToolCompleted{
+					SessionId:   a.state.SessionId,
+					CallId:      call.CallID,
+					Result:      map[string]any{"error": err.Error()},
+					IsError:     true,
+					ShouldRetry: t.Idempotent,
+				})
+				continue
+			}
+
+			if asyncResp != nil {
+				events = append(events, core.AsyncToolPromise{
+					CallId:  call.CallID,
+					Expires: asyncResp.Expires,
+				})
+				continue
+			}
+
+			if syncResp != nil {
+				events = append(events, core.ToolCompleted{
+					SessionId: a.state.SessionId,
+					CallId:    call.CallID,
+					Result:    syncResp.Result,
+					IsError:   syncResp.IsError,
+				})
+				continue
+			}
+
+			// TODO log this bad state caused by misbehaving tool caller
+
+			events = append(events, core.ToolCompleted{
+				SessionId: a.state.SessionId,
+				CallId:    call.CallID,
+				Result:    nil,
+			})
+		}
+
+		if len(events) == 0 {
+			return nil, nil
+		}
+		return events, nil
 
 	default:
 		return nil, core.ErrInvalidState
