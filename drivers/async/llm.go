@@ -57,9 +57,10 @@ type bufferKey struct {
 
 type buffer struct {
 	requests []core.LlmRequest
+	times    []time.Time
 	bytes    int
-	first    time.Time
-	last     time.Time
+	retryAt  time.Time
+	failures int
 }
 
 type BatchPolicy struct {
@@ -157,8 +158,6 @@ func (m *LlmBatchManager) Submit(ctx context.Context, request core.LlmRequest) e
 		TenantId: request.TenantId,
 	}
 
-	now := time.Now()
-
 	m.mu.Lock()
 	if _, exists := m.calls[request.CallId]; exists {
 		m.mu.Unlock()
@@ -167,13 +166,13 @@ func (m *LlmBatchManager) Submit(ctx context.Context, request core.LlmRequest) e
 
 	b := m.buffers[k]
 	if b == nil {
-		b = &buffer{first: now}
+		b = &buffer{}
 		m.buffers[k] = b
 	}
 
 	b.requests = append(b.requests, request)
+	b.times = append(b.times, time.Now())
 	b.bytes += request.Bytes
-	b.last = now
 
 	m.calls[request.CallId] = struct{}{}
 
@@ -182,14 +181,30 @@ func (m *LlmBatchManager) Submit(ctx context.Context, request core.LlmRequest) e
 	return nil
 }
 
+func flushBackoff(failures int) time.Duration {
+	const (
+		base = 2 * time.Second
+		max  = time.Minute
+	)
+	d := base << min(failures-1, 5)
+	if d > max {
+		return max
+	}
+	return d
+}
+
 func (m *LlmBatchManager) shouldFlush(b *buffer, now time.Time) bool {
+	if now.Before(b.retryAt) {
+		return false
+	}
+
 	n := len(b.requests)
 	p := m.policy
 
 	return n > 0 && n >= p.MinRequests && (n >= p.MaxRequests ||
 		b.bytes >= p.MaxBytes ||
-		now.Sub(b.first) >= p.MaxWait ||
-		now.Sub(b.last) >= p.Debounce)
+		now.Sub(b.times[0]) >= p.MaxWait ||
+		now.Sub(b.times[n-1]) >= p.Debounce)
 }
 
 func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []core.LlmRequest) error {
@@ -237,8 +252,10 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 		}
 
 		type flushJob struct {
-			key  bufferKey
-			reqs []core.LlmRequest
+			key      bufferKey
+			reqs     []core.LlmRequest
+			times    []time.Time
+			failures int
 		}
 		var jobs []flushJob
 
@@ -261,18 +278,28 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 				size += r.Bytes
 			}
 
-			reqs := make([]core.LlmRequest, n)
-			copy(reqs, b.requests[:n])
+			// cap at n so retry append cannot overwrite b.requests[n:]
+			reqs := b.requests[:n:n]
+			times := b.times[:n:n]
 
-			clear(b.requests[:n])
 			b.requests = b.requests[n:]
+			b.times = b.times[n:]
 			b.bytes -= size
+
+			failures := b.failures
+			b.failures = 0
+			b.retryAt = time.Time{}
 
 			if len(b.requests) == 0 {
 				delete(m.buffers, k)
 			}
 
-			jobs = append(jobs, flushJob{key: k, reqs: reqs})
+			jobs = append(jobs, flushJob{
+				key:      k,
+				reqs:     reqs,
+				times:    times,
+				failures: failures,
+			})
 		}
 
 		m.mu.Unlock()
@@ -282,15 +309,30 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 				// TODO logging
 
 				// retry later
+				failAt := time.Now()
+				failures := j.failures + 1
+
 				m.mu.Lock()
 				b := m.buffers[j.key]
 				if b == nil {
-					b = &buffer{first: now}
+					b = &buffer{
+						requests: j.reqs,
+						times:    j.times,
+					}
 					m.buffers[j.key] = b
+				} else {
+					b.requests = append(j.reqs, b.requests...)
+					b.times = append(j.times, b.times...)
 				}
-				b.requests = append(j.reqs, b.requests...)
 				for _, r := range j.reqs {
 					b.bytes += r.Bytes
+				}
+				if failures > b.failures {
+					b.failures = failures
+				}
+				retryAt := failAt.Add(flushBackoff(b.failures))
+				if retryAt.After(b.retryAt) {
+					b.retryAt = retryAt
 				}
 				m.mu.Unlock()
 			}
