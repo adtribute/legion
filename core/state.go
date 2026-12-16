@@ -23,6 +23,8 @@ const (
 	Errored
 )
 
+const MaxLlmRetries = 3
+
 var (
 	ErrInvalidState    = errors.New("agent entered an invalid state")
 	ErrSessionNotFound = errors.New("session not found")
@@ -39,8 +41,9 @@ type State struct {
 
 	Items []responses.ResponseInputItemUnionParam
 
-	LlmCalls  int64
-	LlmCallId string
+	LlmCalls    int64
+	LlmCallId   string
+	LlmFailures int
 
 	PendingTools []responses.ResponseOutputItemUnion
 
@@ -81,11 +84,29 @@ func (s *State) Step(e Event) error {
 			}
 		}
 		s.LlmCallId = ""
+		s.LlmFailures = 0
 
 		if len(s.PendingTools) > 0 {
 			s.Status = CallingTools
 		} else {
 			s.Status = Idle
+		}
+
+	case LlmFailed:
+		if e.CallId != s.LlmCallId {
+			return nil
+		}
+		s.LlmFailures++
+		if s.LlmFailures > MaxLlmRetries {
+			s.LlmCallId = ""
+			s.Status = Errored
+			if e.Err != nil {
+				s.TerminatingError = e.Err.Error()
+			} else {
+				s.TerminatingError = "llm call failed"
+			}
+		} else {
+			s.infer()
 		}
 	}
 
@@ -122,7 +143,7 @@ func (s *State) infer() {
 }
 
 func (s *State) LlmCall(spec *AgentSpec) (LlmRequest, error) {
-	if s.Status != AwaitingLLM {
+	if s.Status != AwaitingLLM || spec == nil {
 		return LlmRequest{}, ErrInvalidState
 	}
 

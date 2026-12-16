@@ -31,12 +31,12 @@ type BatchMeta struct {
 }
 
 type Batch struct {
-	ProviderId string // External batch ID
-	Model      string
-	TenantId   string
-	Entries    []batchKey
-	CreatedAt  time.Time
-	Handled    bool
+	ProviderId  string // External batch ID
+	Model       string
+	TenantId    string
+	Entries     []batchKey
+	CreatedAt   time.Time
+	unpersisted bool
 }
 
 type batchKey struct {
@@ -136,6 +136,7 @@ func (m *LlmBatchManager) SetAgentManager(a *AgentManager) {
 var (
 	ErrRequestTooLarge = errors.New("request too large")
 	ErrMissingResult   = errors.New("missing result from completed batch")
+	ErrBatchFailed     = errors.New("batch failed")
 )
 
 func (m *LlmBatchManager) Submit(ctx context.Context, request core.LlmRequest) error {
@@ -233,6 +234,7 @@ func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []core.Ll
 	if err != nil {
 		// money spent at this point, might as well try to let it go e2e just in memory
 		// but would like this to be more durable, maybe recover from BatchProvider.List
+		b.unpersisted = true
 
 		// TODO logging
 	}
@@ -368,9 +370,7 @@ func (m *LlmBatchManager) poll(ctx context.Context) {
 
 	pending := make([]*Batch, 0, len(m.batches))
 	for _, b := range m.batches {
-		if !b.Handled {
-			pending = append(pending, b)
-		}
+		pending = append(pending, b)
 	}
 	m.mu.Unlock()
 
@@ -394,6 +394,21 @@ func (m *LlmBatchManager) poll(ctx context.Context) {
 			continue
 		}
 	}
+}
+
+func hasRetryableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range u.Unwrap() {
+			if !errors.Is(e, core.ErrSessionNotFound) {
+				return true
+			}
+		}
+		return false
+	}
+	return !errors.Is(err, core.ErrSessionNotFound)
 }
 
 func (m *LlmBatchManager) resolveCompleted(ctx context.Context, b *Batch) {
@@ -446,18 +461,19 @@ func (m *LlmBatchManager) resolveCompleted(ctx context.Context, b *Batch) {
 		})
 	}
 
-	if err := res.Deliver(ctx, events); err != nil {
+	if err := res.Deliver(ctx, events); hasRetryableErr(err) {
 		// TODO logging
 		return
 	}
 
-	if err := m.store.MarkBatchHandled(ctx, b.ProviderId); err != nil {
-		// TODO logging
-		return
+	if !b.unpersisted {
+		if err := m.store.MarkBatchHandled(ctx, b.ProviderId); err != nil {
+			// TODO logging
+			return
+		}
 	}
 
 	m.mu.Lock()
-	b.Handled = true
 	delete(m.batches, b.ProviderId)
 	for _, e := range b.Entries {
 		delete(m.calls, e.callId)
@@ -476,21 +492,23 @@ func (m *LlmBatchManager) resolveFailed(ctx context.Context, b *Batch) {
 		events[i] = core.LlmFailed{
 			SessionId: e.sessionId,
 			CallId:    e.callId,
+			Err:       ErrBatchFailed,
 		}
 	}
 
-	if err := res.Deliver(ctx, events); err != nil {
+	if err := res.Deliver(ctx, events); hasRetryableErr(err) {
 		// TODO logging
 		return
 	}
 
-	if err := m.store.MarkBatchHandled(ctx, b.ProviderId); err != nil {
-		// TODO logging
-		return
+	if !b.unpersisted {
+		if err := m.store.MarkBatchHandled(ctx, b.ProviderId); err != nil {
+			// TODO logging
+			return
+		}
 	}
 
 	m.mu.Lock()
-	b.Handled = true
 	delete(m.batches, b.ProviderId)
 	for _, e := range b.Entries {
 		delete(m.calls, e.callId)

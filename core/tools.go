@@ -65,10 +65,6 @@ func (t ToolSpec) Call(ctx context.Context, args map[string]any) (*AsyncToolResp
 	return t.caller(ctx, args)
 }
 
-func (t *ToolSpec) SetCaller(c ToolCaller) {
-	t.caller = c
-}
-
 func (t ToolSpec) AsParam() responses.ToolUnionParam {
 	if t.Type == "tool_search" && t.Name == "ToolSearch" {
 		return responses.ToolUnionParam{
@@ -178,4 +174,8 @@ func ParseToolArgs(call responses.ResponseOutputItemUnion) map[string]any {
 		return m
 	}
 	return m
+}
+
+type ToolProvider interface {
+	Resolve(ctx context.Context, tenantId string, tool *ToolSpec) error
 }

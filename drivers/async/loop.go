@@ -248,7 +248,7 @@ func (r *Reservation) Release() {
 	r.open = false
 }
 
-func (m *AgentManager) ensureAgents(ctx context.Context, d delivery) error {
+func (m *AgentManager) ensureAgents(ctx context.Context, d *delivery) error {
 	missing := make(map[string]struct{})
 	for _, e := range d.events {
 		sessId := e.event.EventSessionId()
@@ -306,7 +306,7 @@ func (m *AgentManager) route(ctx context.Context, d delivery) {
 		}
 	}()
 
-	if err := m.ensureAgents(ctx, d); err != nil {
+	if err := m.ensureAgents(ctx, &d); err != nil {
 		for _, e := range d.events {
 			e.done <- err
 		}
@@ -442,7 +442,7 @@ func (a *AgentLoop) apply(ctx context.Context, ee []core.Event) error {
 
 func (a *AgentLoop) advance(ctx context.Context) ([]core.Event, error) {
 	switch a.state.Status {
-	case core.Idle:
+	case core.Idle, core.Errored:
 		return nil, nil
 
 	case core.AwaitingLLM:
