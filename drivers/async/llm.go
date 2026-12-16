@@ -71,8 +71,6 @@ type BatchPolicy struct {
 	PollEvery   time.Duration
 }
 
-type EventReceiver func(context.Context, []core.DeliverableEvent) error
-
 type LlmBatchManager struct {
 	mu      sync.Mutex
 	buffers map[bufferKey]*buffer
@@ -82,14 +80,13 @@ type LlmBatchManager struct {
 	provider BatchProvider
 	policy   BatchPolicy
 	store    Store
-	deliver  EventReceiver
+	agents   *AgentManager
 }
 
 func NewLlmBatchManager(
 	ctx context.Context,
 	provider BatchProvider,
 	store Store,
-	deliver EventReceiver,
 	policy BatchPolicy,
 ) (*LlmBatchManager, error) {
 	if policy.MinRequests <= 0 ||
@@ -108,7 +105,6 @@ func NewLlmBatchManager(
 		buffers:  make(map[bufferKey]*buffer),
 		batches:  make(map[string]*Batch),
 		calls:    make(map[string]struct{}),
-		deliver:  deliver,
 	}
 
 	batches, err := store.LoadUnhandledBatches(ctx)
@@ -118,13 +114,21 @@ func NewLlmBatchManager(
 
 	for _, b := range batches {
 		m.batches[b.ProviderId] = b
-
 		for _, e := range b.Entries {
 			m.calls[e.callId] = struct{}{}
 		}
 	}
 
+	go m.flushLoop(ctx)
+	go m.pollLoop(ctx)
+
 	return m, nil
+}
+
+func (m *LlmBatchManager) SetAgentManager(a *AgentManager) {
+	m.mu.Lock()
+	m.agents = a
+	m.mu.Unlock()
 }
 
 var ErrRequestTooLarge = errors.New("request too large")
@@ -194,7 +198,7 @@ func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []core.Ll
 		return err
 	}
 
-	b := Batch{
+	b := &Batch{
 		ProviderId: id,
 		Model:      k.Model,
 		TenantId:   k.TenantId,
@@ -206,7 +210,7 @@ func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []core.Ll
 		b.Entries[i] = batchKey{callId: req.CallId, sessionId: req.SessionId}
 	}
 
-	err = m.store.InsertBatch(ctx, b)
+	err = m.store.InsertBatch(ctx, *b)
 	if err != nil {
 		// money spent at this point, might as well try to let it go e2e just in memory
 		// but would like this to be more durable, maybe recover from BatchProvider.List
@@ -214,17 +218,29 @@ func (m *LlmBatchManager) flush(ctx context.Context, k bufferKey, reqs []core.Ll
 		// TODO logging
 	}
 
+	m.mu.Lock()
+	m.batches[id] = b
+	m.mu.Unlock()
+
 	return nil
 }
 
 func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 	t := time.NewTicker(time.Second)
+	defer t.Stop()
+
 	for {
 		select {
 		case <-t.C:
 		case <-ctx.Done():
 			return
 		}
+
+		type flushJob struct {
+			key  bufferKey
+			reqs []core.LlmRequest
+		}
+		var jobs []flushJob
 
 		m.mu.Lock()
 		now := time.Now()
@@ -245,13 +261,8 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 				size += r.Bytes
 			}
 
-			err := m.flush(ctx, k, b.requests[:n])
-			if err != nil {
-				// TODO logging
-
-				// retry later
-				continue
-			}
+			reqs := make([]core.LlmRequest, n)
+			copy(reqs, b.requests[:n])
 
 			clear(b.requests[:n])
 			b.requests = b.requests[n:]
@@ -260,44 +271,37 @@ func (m *LlmBatchManager) flushLoop(ctx context.Context) {
 			if len(b.requests) == 0 {
 				delete(m.buffers, k)
 			}
+
+			jobs = append(jobs, flushJob{key: k, reqs: reqs})
 		}
 
 		m.mu.Unlock()
-	}
-}
 
-func (m *LlmBatchManager) resolveBatch(ctx context.Context, batch *Batch, meta BatchMeta) {
-	if meta.Status == Failed {
-		failures := make([]core.DeliverableEvent, len(batch.Entries))
-		for i, call := range batch.Entries {
-			failures[i] = core.LlmFailed{SessionId: call.sessionId, CallId: call.callId}
+		for _, j := range jobs {
+			if err := m.flush(ctx, j.key, j.reqs); err != nil {
+				// TODO logging
+
+				// retry later
+				m.mu.Lock()
+				b := m.buffers[j.key]
+				if b == nil {
+					b = &buffer{first: now}
+					m.buffers[j.key] = b
+				}
+				b.requests = append(j.reqs, b.requests...)
+				for _, r := range j.reqs {
+					b.bytes += r.Bytes
+				}
+				m.mu.Unlock()
+			}
 		}
-		if err := m.deliver(ctx, failures); err != nil {
-			// TODO loggin
-			return
-		}
-		m.mu.Lock()
-		delete(m.batches, meta.Id)
-		for _, call := range batch.Entries {
-			delete(m.calls, call.callId)
-		}
-		m.mu.Unlock()
 	}
-
-	results, err := m.provider.Results(ctx, meta.Id)
-	if err != nil {
-		// TODO logging
-		// just try again later
-		return
-	}
-
-	var events []core.DeliverableEvent
-
-	m.deliver(ctx)
 }
 
 func (m *LlmBatchManager) pollLoop(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
+	t := time.NewTicker(m.policy.PollEvery)
+	defer t.Stop()
+
 	for {
 		select {
 		case <-t.C:
@@ -305,20 +309,127 @@ func (m *LlmBatchManager) pollLoop(ctx context.Context) {
 			return
 		}
 
-		m.mu.Lock()
+		m.poll(ctx)
+	}
+}
 
-		for id, batch := range m.batches {
-			meta, err := m.provider.Status(ctx, id)
-			if err != nil {
-				// TODO logging
-				continue
-			}
+func (m *LlmBatchManager) poll(ctx context.Context) {
+	m.mu.Lock()
+	if m.agents == nil {
+		m.mu.Unlock()
+		return
+	}
 
-			if meta.Status == Waiting {
-				continue
-			}
+	pending := make([]*Batch, 0, len(m.batches))
+	for _, b := range m.batches {
+		if !b.Handled {
+			pending = append(pending, b)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, b := range pending {
+		meta, err := m.provider.Status(ctx, b.ProviderId)
+		if err != nil {
+			// TODO logging
+			continue
+		}
+		if meta.Status == Waiting {
+			continue
 		}
 
-		m.mu.Unlock()
+		if meta.Status == Completed {
+			m.resolveCompleted(ctx, b)
+			continue
+		}
+
+		if meta.Status == Failed {
+			m.resolveFailed(ctx, b)
+			continue
+		}
 	}
+}
+
+func (m *LlmBatchManager) resolveCompleted(ctx context.Context, b *Batch) {
+	res, err := m.agents.Reserve(ctx, len(b.Entries))
+	if err != nil {
+		return
+	}
+
+	results, err := m.provider.Results(ctx, b.ProviderId)
+	if err != nil {
+		// TODO logging
+		// just try again later
+		res.Release()
+		return
+	}
+
+	sessByCall := make(map[string]string, len(b.Entries))
+	for _, e := range b.Entries {
+		sessByCall[e.callId] = e.sessionId
+	}
+
+	events := make([]core.DeliverableEvent, len(results))
+	for i, r := range results {
+		sess := r.SessionId
+		if sess == "" {
+			sess = sessByCall[r.CallId]
+		}
+		events[i] = core.LlmCompleted{
+			SessionId: sess,
+			CallId:    r.CallId,
+			Output:    r.RawResponse.Output,
+		}
+	}
+
+	if err := res.Deliver(ctx, events); err != nil {
+		// TODO logging
+		return
+	}
+
+	if err := m.store.MarkBatchHandled(ctx, b.ProviderId); err != nil {
+		// TODO logging
+		return
+	}
+
+	m.mu.Lock()
+	b.Handled = true
+	delete(m.batches, b.ProviderId)
+	for _, e := range b.Entries {
+		delete(m.calls, e.callId)
+	}
+	m.mu.Unlock()
+}
+
+func (m *LlmBatchManager) resolveFailed(ctx context.Context, b *Batch) {
+	res, err := m.agents.Reserve(ctx, len(b.Entries))
+	if err != nil {
+		return
+	}
+
+	events := make([]core.DeliverableEvent, len(b.Entries))
+	for i, e := range b.Entries {
+		events[i] = core.LlmFailed{
+			SessionId: e.sessionId,
+			CallId:    e.callId,
+		}
+	}
+
+	if err := res.Deliver(ctx, events); err != nil {
+		// TODO logging
+		return
+	}
+
+	if err := m.store.MarkBatchHandled(ctx, b.ProviderId); err != nil {
+		// TODO logging
+		return
+	}
+
+	m.mu.Lock()
+	b.Handled = true
+	delete(m.batches, b.ProviderId)
+	for _, e := range b.Entries {
+		delete(m.calls, e.callId)
+	}
+	m.mu.Unlock()
 }

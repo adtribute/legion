@@ -34,6 +34,10 @@ func NewAgentManager(ctx context.Context, llm *LlmBatchManager, store core.Store
 		maxActive:  maxActive,
 	}
 
+	if llm != nil {
+		llm.SetAgentManager(a)
+	}
+
 	go a.run(ctx)
 	go a.commitProcess(ctx)
 
