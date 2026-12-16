@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -132,7 +133,10 @@ func (m *LlmBatchManager) SetAgentManager(a *AgentManager) {
 	m.mu.Unlock()
 }
 
-var ErrRequestTooLarge = errors.New("request too large")
+var (
+	ErrRequestTooLarge = errors.New("request too large")
+	ErrMissingResult   = errors.New("missing result from completed batch")
+)
 
 func (m *LlmBatchManager) Submit(ctx context.Context, request core.LlmRequest) error {
 	m.mu.Lock()
@@ -406,22 +410,40 @@ func (m *LlmBatchManager) resolveCompleted(ctx context.Context, b *Batch) {
 		return
 	}
 
-	sessByCall := make(map[string]string, len(b.Entries))
+	missing := make(map[string]string, len(b.Entries))
 	for _, e := range b.Entries {
-		sessByCall[e.callId] = e.sessionId
+		missing[e.callId] = e.sessionId
 	}
 
-	events := make([]core.DeliverableEvent, len(results))
-	for i, r := range results {
-		sess := r.SessionId
-		if sess == "" {
-			sess = sessByCall[r.CallId]
+	events := make([]core.DeliverableEvent, 0, len(b.Entries))
+	for _, r := range results {
+		if _, ok := missing[r.CallId]; !ok {
+			continue
 		}
-		events[i] = core.LlmCompleted{
-			SessionId: sess,
+		delete(missing, r.CallId)
+
+		if r.RawResponse.Error.Code != "" || r.RawResponse.Error.Message != "" {
+			events = append(events, core.LlmFailed{
+				SessionId: r.SessionId,
+				CallId:    r.CallId,
+				Err:       fmt.Errorf("%s: %s", r.RawResponse.Error.Code, r.RawResponse.Error.Message),
+			})
+			continue
+		}
+
+		events = append(events, core.LlmCompleted{
+			SessionId: r.SessionId,
 			CallId:    r.CallId,
 			Output:    r.RawResponse.Output,
-		}
+		})
+	}
+
+	for callId, sess := range missing {
+		events = append(events, core.LlmFailed{
+			SessionId: sess,
+			CallId:    callId,
+			Err:       ErrMissingResult,
+		})
 	}
 
 	if err := res.Deliver(ctx, events); err != nil {
